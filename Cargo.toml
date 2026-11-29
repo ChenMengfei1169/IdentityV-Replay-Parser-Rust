@@ -1,0 +1,38 @@
+[package]
+name = "IdentityV-Replay-Parser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+rayon = "1.10"
+eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts"] }
+rfd = { version = "0.17", default-features = false }
+serde_json = "1.0"
+smol_str = "0.3.7"
+libdeflater = { version = "1.26", optional = true }
+mimalloc = { version = "0.1.52", optional = true }
+
+[features]
+default = ["native-deflate", "mimalloc-allocator"]
+# C libdeflate backend for raw DEFLATE. Disable it for a pure-Rust build.
+native-deflate = ["dep:libdeflater"]
+# C mimalloc global allocator. Disable it for a pure-Rust build.
+mimalloc-allocator = ["dep:mimalloc"]
+
+[[bin]]
+name = "IdentityV_Replay_Parser_CLI"
+path = "src/main.rs"
+
+[[bin]]
+name = "IdentityV_Replay_Parser_GUI"
+path = "src/gui/main.rs"
+
+[lib]
+name = "idv"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
