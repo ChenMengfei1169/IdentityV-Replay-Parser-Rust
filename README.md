@@ -1,4 +1,4 @@
-# 第五人格录像解析器 · Rust 重构版
+# IdentityV-Replay-Parser-Rust
 
 这是 [ChenMengfei1169/IdentityV-Replay-Parser](https://github.com/ChenMengfei1169/IdentityV-Replay-Parser)（Python / Tkinter 实现）的 **Rust** 重构版本。核心解析逻辑与界面全部用 Rust 重写，**不依赖 Python 运行时**。默认构建会编译两个 C 组件：`libdeflate`（内置 SIMD 的 DEFLATE 实现）和 `mimalloc`（面向大量小对象分配的分配器）；同时保留纯 Rust 的 `zlib-rs` 与系统分配器回退，可用 `--no-default-features` 构建。
 
