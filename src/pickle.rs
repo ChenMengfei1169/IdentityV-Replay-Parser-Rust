@@ -1,6 +1,7 @@
 //! A from-scratch implementation of Python's pickle protocol (0-5) covering the
 //! opcode subset CPython emits for Identity V replay files.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -36,69 +37,8 @@ fn err<T>(message: impl Into<String>) -> Result<T, PickleError> {
     Err(PickleError::new(message))
 }
 
-/// Memo indices below this are kept in a flat vector; the replay files stay in
-/// the low thousands, so the map is only ever a safety net.
-const MEMO_DENSE_LIMIT: u64 = 1 << 20;
-
-// Opcodes. Keep the original CPython spelling so a diff against its sources stays
-// readable.
-const OP_MARK: u8 = b'(';
-const OP_STOP: u8 = b'.';
-const OP_POP: u8 = b'0';
-const OP_POP_MARK: u8 = b'1';
-const OP_DUP: u8 = b'2';
-const OP_FLOAT: u8 = b'F';
-const OP_INT: u8 = b'I';
-const OP_BININT: u8 = b'J';
-const OP_BININT1: u8 = b'K';
-const OP_LONG: u8 = b'L';
-const OP_BININT2: u8 = b'M';
-const OP_NONE: u8 = b'N';
-const OP_REDUCE: u8 = b'R';
-const OP_STRING: u8 = b'S';
-const OP_BINSTRING: u8 = b'T';
-const OP_SHORT_BINSTRING: u8 = b'U';
-const OP_UNICODE: u8 = b'V';
-const OP_BINUNICODE: u8 = b'X';
-const OP_APPEND: u8 = b'a';
-const OP_BUILD: u8 = b'b';
-const OP_GLOBAL: u8 = b'c';
-const OP_DICT: u8 = b'd';
-const OP_EMPTY_DICT: u8 = b'}';
-const OP_APPENDS: u8 = b'e';
-const OP_BINGET: u8 = b'h';
-const OP_LONG_BINGET: u8 = b'j';
-const OP_LIST: u8 = b'l';
-const OP_EMPTY_LIST: u8 = b']';
-const OP_BINPUT: u8 = b'q';
-const OP_LONG_BINPUT: u8 = b'r';
-const OP_SETITEM: u8 = b's';
-const OP_TUPLE: u8 = b't';
-const OP_EMPTY_TUPLE: u8 = b')';
-const OP_SETITEMS: u8 = b'u';
-const OP_BINFLOAT: u8 = b'G';
-const OP_BINBYTES: u8 = b'B';
-const OP_SHORT_BINBYTES: u8 = b'C';
-const OP_PROTO: u8 = 0x80;
-const OP_NEWOBJ: u8 = 0x81;
-const OP_TUPLE1: u8 = 0x85;
-const OP_TUPLE2: u8 = 0x86;
-const OP_TUPLE3: u8 = 0x87;
-const OP_NEWTRUE: u8 = 0x88;
-const OP_NEWFALSE: u8 = 0x89;
-const OP_LONG1: u8 = 0x8a;
-const OP_LONG4: u8 = 0x8b;
-const OP_SHORT_BINUNICODE: u8 = 0x8c;
-const OP_BINUNICODE8: u8 = 0x8d;
-const OP_BINBYTES8: u8 = 0x8e;
-const OP_EMPTY_SET: u8 = 0x8f;
-const OP_ADDITEMS: u8 = 0x90;
-const OP_FROZENSET: u8 = 0x91;
-const OP_NEWOBJ_EX: u8 = 0x92;
-const OP_STACK_GLOBAL: u8 = 0x93;
-const OP_MEMOIZE: u8 = 0x94;
-const OP_FRAME: u8 = 0x95;
-const OP_BYTEARRAY8: u8 = 0x96;
+// Opcodes live in `pickle_ops` so the arena-backed reader shares the same table.
+use crate::pickle_ops::*;
 
 /// A cursor over the pickle byte stream.
 struct Reader<'a> {
@@ -134,7 +74,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads up to and excluding a newline; the newline itself is consumed.
-    fn line(&mut self) -> Result<String, PickleError> {
+    fn line(&mut self) -> Result<Cow<'a, str>, PickleError> {
         let start = self.pos;
         while self.pos < self.data.len() && self.data[self.pos] != b'\n' {
             self.pos += 1;
@@ -142,7 +82,11 @@ impl<'a> Reader<'a> {
         if self.pos >= self.data.len() {
             return err("unexpected end of pickle data (line)");
         }
-        let text = String::from_utf8_lossy(&self.data[start..self.pos]).into_owned();
+        let bytes = &self.data[start..self.pos];
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+        };
         self.pos += 1;
         Ok(text)
     }
@@ -201,13 +145,10 @@ fn parse_text_long(raw: &str) -> Result<Value, PickleError> {
     }
 }
 
-fn hex_nibble(ch: u8) -> Result<u32, PickleError> {
-    match ch {
-        b'0'..=b'9' => Ok(u32::from(ch - b'0')),
-        b'a'..=b'f' => Ok(u32::from(ch - b'a') + 10),
-        b'A'..=b'F' => Ok(u32::from(ch - b'A') + 10),
-        _ => err("invalid hex digit"),
-    }
+fn hex_value(ch: u8) -> Result<u32, PickleError> {
+    hex_nibble(ch)
+        .map(u32::from)
+        .ok_or_else(|| PickleError::new("invalid hex digit"))
 }
 
 fn push_code_point(out: &mut String, code: u32) {
@@ -242,7 +183,7 @@ fn decode_unicode_escape(text: &str) -> Result<String, PickleError> {
                 }
                 let mut code = 0u32;
                 for _ in 0..4 {
-                    code = (code << 4) | hex_nibble(bytes[index])?;
+                    code = (code << 4) | hex_value(bytes[index])?;
                     index += 1;
                 }
                 push_code_point(&mut out, code);
@@ -253,7 +194,7 @@ fn decode_unicode_escape(text: &str) -> Result<String, PickleError> {
                 }
                 let mut code = 0u32;
                 for _ in 0..8 {
-                    code = (code << 4) | hex_nibble(bytes[index])?;
+                    code = (code << 4) | hex_value(bytes[index])?;
                     index += 1;
                 }
                 push_code_point(&mut out, code);
@@ -262,7 +203,7 @@ fn decode_unicode_escape(text: &str) -> Result<String, PickleError> {
                 if index + 2 > bytes.len() {
                     return err("truncated backslash-x escape in UNICODE opcode");
                 }
-                let value = (hex_nibble(bytes[index])? << 4) | hex_nibble(bytes[index + 1])?;
+                let value = (hex_value(bytes[index])? << 4) | hex_value(bytes[index + 1])?;
                 index += 2;
                 push_code_point(&mut out, value);
             }
@@ -309,7 +250,7 @@ fn decode_repr_string(text: &str) -> Result<Vec<u8>, PickleError> {
                 if index + 2 > body.len() {
                     return err("truncated backslash-x escape in STRING opcode");
                 }
-                out.push(((hex_nibble(body[index])? << 4) | hex_nibble(body[index + 1])?) as u8);
+                out.push(((hex_value(body[index])? << 4) | hex_value(body[index + 1])?) as u8);
                 index += 2;
             }
             other => out.push(other),
@@ -320,43 +261,21 @@ fn decode_repr_string(text: &str) -> Result<Vec<u8>, PickleError> {
 
 fn make_instance(module: &str, name: &str) -> Value {
     Value::Instance(Rc::new(Instance {
-        module: module.to_string(),
-        name: name.to_string(),
+        module: SmolStr::new(module),
+        name: SmolStr::new(name),
         state: None,
     }))
 }
 
-/// Encode a UTF-8 string as Latin-1 code points, which is what _codecs.encode
-/// with the latin-1 codec produces for the 12 byte ObjectId payload.
-fn utf8_to_latin1(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x80 {
-            out.push(byte);
-            index += 1;
-        } else if (byte & 0xE0) == 0xC0 && index + 1 < bytes.len() {
-            out.push(((byte & 0x1F) << 6) | (bytes[index + 1] & 0x3F));
-            index += 2;
-        } else {
-            out.push(b'?');
-            index += 1;
-        }
-    }
-    out
-}
-
-fn tuple_items(value: &Value) -> Result<Vec<Value>, PickleError> {
-    match value {
-        Value::Tuple(items) | Value::List(items) => Ok(items.as_ref().clone()),
-        _ => err("expected a tuple of arguments"),
-    }
+fn decode_object_id(hex: &str) -> Result<[u8; 12], PickleError> {
+    decode_object_id_hex(hex).ok_or_else(|| PickleError::new("invalid ObjectId hex payload"))
 }
 
 fn make_set_from(args: &Value) -> Result<Value, PickleError> {
-    let items = tuple_items(args)?;
+    let items = match args {
+        Value::Tuple(items) | Value::List(items) => items,
+        _ => return err("expected a tuple of arguments"),
+    };
     if items.len() != 1 {
         return err("set() expects exactly one argument");
     }
@@ -382,7 +301,10 @@ fn apply_reduce(func: &Value, args: &Value) -> Result<Value, PickleError> {
         return make_set_from(args);
     }
     if module == "_codecs" && (name == "encode" || name == "decode") {
-        let items = tuple_items(args)?;
+        let items = match args {
+            Value::Tuple(items) | Value::List(items) => items,
+            _ => return err("expected a tuple of arguments"),
+        };
         let text = match items.first() {
             Some(Value::Str(text)) => text,
             Some(_) => return err("_codecs.encode expects a string"),
@@ -398,7 +320,10 @@ fn apply_reduce(func: &Value, args: &Value) -> Result<Value, PickleError> {
         return Ok(Value::from_bytes(text.as_bytes().to_vec()));
     }
     if module == "bson.objectid" && name == "ObjectId" {
-        let items = tuple_items(args)?;
+        let items = match args {
+            Value::Tuple(items) | Value::List(items) => items,
+            _ => return err("expected a tuple of arguments"),
+        };
         let first = match items.first() {
             Some(value) => value,
             None => return err("ObjectId without arguments"),
@@ -412,25 +337,20 @@ fn apply_reduce(func: &Value, args: &Value) -> Result<Value, PickleError> {
                 id.copy_from_slice(raw);
             }
             Value::Str(hex) => {
-                if hex.len() != 24 {
-                    return err("ObjectId hex payload is not 24 characters");
-                }
-                let bytes = hex.as_bytes();
-                for slot in 0..12 {
-                    let hi = hex_nibble(bytes[slot * 2])?;
-                    let lo = hex_nibble(bytes[slot * 2 + 1])?;
-                    id[slot] = ((hi << 4) | lo) as u8;
-                }
+                id = decode_object_id(hex)?;
             }
             _ => return err("ObjectId payload has an unsupported type"),
         }
         return Ok(Value::ObjectId(id));
     }
     if (module == "copyreg" || module == "copy_reg") && name == "_reconstructor" {
-        let items = tuple_items(args)?;
+        let items = match args {
+            Value::Tuple(items) | Value::List(items) => items,
+            _ => return err("expected a tuple of arguments"),
+        };
         let mut result = Instance {
-            module: String::new(),
-            name: String::new(),
+            module: SmolStr::new_static(""),
+            name: SmolStr::new_static(""),
             state: None,
         };
         if let Some(Value::Instance(inner)) = items.first() {
@@ -448,8 +368,8 @@ fn apply_reduce(func: &Value, args: &Value) -> Result<Value, PickleError> {
 }
 
 fn apply_build(target: Value, state: Value) -> Result<Value, PickleError> {
-    let instance = match &target {
-        Value::Instance(instance) => instance.clone(),
+    let instance = match target {
+        Value::Instance(instance) => instance,
         _ => return err("BUILD applied to a non-instance value"),
     };
     if instance.is_object_id() {
@@ -462,23 +382,30 @@ fn apply_build(target: Value, state: Value) -> Result<Value, PickleError> {
                 id.copy_from_slice(raw);
                 return Ok(Value::ObjectId(id));
             }
-            Value::Str(_) => {
-                return apply_reduce(
-                    &make_instance("bson.objectid", "ObjectId"),
-                    &Value::from_tuple(vec![state]),
-                );
+            Value::Str(hex) => {
+                return match decode_object_id(hex) {
+                    Ok(id) => Ok(Value::ObjectId(id)),
+                    Err(error) => Err(error),
+                };
             }
             _ => {}
         }
     }
-    let mut updated = instance.as_ref().clone();
-    updated.state = Some(state);
-    Ok(Value::Instance(Rc::new(updated)))
+    let mut instance = instance;
+    if let Some(updated) = Rc::get_mut(&mut instance) {
+        updated.state = Some(state);
+    } else {
+        let mut updated = instance.as_ref().clone();
+        updated.state = Some(state);
+        instance = Rc::new(updated);
+    }
+    Ok(Value::Instance(instance))
 }
 
 /// A string opcode payload: short strings stay inline, longer ones share an Arc.
 fn value_from_utf8(raw: &[u8]) -> Value {
     match std::str::from_utf8(raw) {
+        Ok(text) if text.len() <= SmolStr::INLINE_CAP => Value::Str(SmolStr::new_inline(text)),
         Ok(text) => Value::Str(SmolStr::new(text)),
         Err(_) => Value::Str(SmolStr::new(String::from_utf8_lossy(raw).as_ref())),
     }
@@ -791,6 +718,49 @@ pub fn unpickle(data: &[u8]) -> Result<Value, PickleError> {
                 }
                 if !(stack.len() - mark).is_multiple_of(2) {
                     return err("SETITEMS with an odd number of items");
+                }
+                let reusable = matches!(
+                    &stack[mark - 1],
+                    Value::Dict(dict) if dict.is_empty()
+                );
+                if reusable {
+                    // EMPTY_DICT followed directly by SETITEMS is the dominant
+                    // shape in replay pickles. Build the final map in one pass
+                    // instead of copying the shared empty map through COW first.
+                    let pair_count = (stack.len() - mark) / 2;
+                    let mut dict = Dict::with_capacity(pair_count);
+                    let string_keys = stack[mark..]
+                        .iter()
+                        .step_by(2)
+                        .all(|key| matches!(key, Value::Str(_)));
+                    let distinct_keys = string_keys && {
+                        let keys: HashMap<&str, ()> = stack[mark..]
+                            .iter()
+                            .step_by(2)
+                            .filter_map(Value::as_str)
+                            .map(|key| (key, ()))
+                            .collect();
+                        keys.len() == pair_count
+                    };
+                    let mut drained = stack.drain(mark..);
+                    if distinct_keys {
+                        while let (Some(key), Some(value)) = (drained.next(), drained.next()) {
+                            dict.items.push((key, value));
+                        }
+                    } else if string_keys {
+                        while let (Some(key), Some(value)) = (drained.next(), drained.next()) {
+                            dict.set(key, value);
+                        }
+                    } else {
+                        while let (Some(key), Some(value)) = (drained.next(), drained.next()) {
+                            dict.set(key, value);
+                        }
+                    }
+                    drop(drained);
+                    if let Value::Dict(slot) = &mut stack[mark - 1] {
+                        *slot = Rc::new(dict);
+                    }
+                    continue;
                 }
                 let mut target = std::mem::replace(&mut stack[mark - 1], Value::None);
                 let mut drained = stack.drain(mark..);
@@ -1156,5 +1126,57 @@ mod tests {
         assert_eq!(pickle(&Value::Int(300), 2)[2], OP_BININT2);
         assert_eq!(pickle(&Value::Int(70000), 2)[2], OP_BININT);
         assert_eq!(pickle(&Value::Int(1i64 << 40), 2)[2], OP_LONG1);
+    }
+
+    #[test]
+    fn duplicate_string_keys_keep_the_first_position_and_last_value() {
+        let data = [
+            OP_PROTO,
+            2,
+            OP_EMPTY_DICT,
+            OP_MARK,
+            OP_BINUNICODE,
+            4,
+            0,
+            0,
+            0,
+            b's',
+            b'a',
+            b'm',
+            b'e',
+            OP_BININT1,
+            1,
+            OP_BINUNICODE,
+            5,
+            0,
+            0,
+            0,
+            b'o',
+            b't',
+            b'h',
+            b'e',
+            b'r',
+            OP_BININT1,
+            2,
+            OP_BINUNICODE,
+            4,
+            0,
+            0,
+            0,
+            b's',
+            b'a',
+            b'm',
+            b'e',
+            OP_BININT1,
+            3,
+            OP_SETITEMS,
+            OP_STOP,
+        ];
+        let dict = unpickle(&data).unwrap();
+        let dict = dict.as_dict().unwrap();
+        assert_eq!(dict.items.len(), 2);
+        assert_eq!(dict.items[0].0.as_str(), Some("same"));
+        assert_eq!(dict.items[0].1.as_int(), Some(3));
+        assert_eq!(dict.items[1].0.as_str(), Some("other"));
     }
 }

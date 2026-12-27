@@ -12,6 +12,7 @@ use crate::export::{
 use crate::log::{LogLevel, log_error, log_warning, set_log_level};
 use crate::text::{display_width, path_from_utf8, path_to_utf8};
 use crate::value::{Value, py_repr};
+use crate::zip::{DEFAULT_LEVEL, MAX_LEVEL, MIN_LEVEL};
 
 // --- streams ----------------------------------------------------------------
 
@@ -1202,6 +1203,12 @@ fn store_action(dest: &str, options: &[&str], help: &str) -> Action {
     action
 }
 
+fn typed_store_action(dest: &str, options: &[&str], metavar: &str, help: &str) -> Action {
+    let mut action = store_action(dest, options, help);
+    action.metavar = metavar.to_string();
+    action
+}
+
 fn flag_action(dest: &str, options: &[&str], help: &str) -> Action {
     let mut action = store_action(dest, options, help);
     action.nargs = NargsKind::Zero;
@@ -1229,6 +1236,7 @@ struct Options {
     output_dir: PathBuf,
     hash: Option<String>,
     force: bool,
+    compression_level: u32,
     zip_file: PathBuf,
 }
 
@@ -1349,6 +1357,12 @@ fn build_parsers(root_prog: &str) -> Reporter {
         &["--hash"],
         "Export a single replay by folder hash (overrides filter)",
     ));
+    parsers[export_id].actions.push(typed_store_action(
+        "compression_level",
+        &["--compression-level"],
+        "{0..9}",
+        "ZIP compression level 0-9 (default: 6)",
+    ));
     parsers[export_id].actions.push(flag_action(
         "force",
         &["--force", "-f"],
@@ -1406,6 +1420,7 @@ fn parse_arguments(arguments: &[String]) -> Options {
     let mut options = Options {
         verbose: has("verbose"),
         command: first("command"),
+        compression_level: DEFAULT_LEVEL,
         ..Options::default()
     };
 
@@ -1433,6 +1448,9 @@ fn parse_arguments(arguments: &[String]) -> Options {
         if has("hash") {
             options.hash = Some(first("hash"));
         }
+        if has("compression_level") {
+            options.compression_level = parse_compression_level(&first("compression_level"));
+        }
         options.force = has("force");
     } else {
         options.root_dir = path_from_utf8(&first("root_dir"));
@@ -1440,6 +1458,13 @@ fn parse_arguments(arguments: &[String]) -> Options {
         options.force = has("force");
     }
     options
+}
+
+fn parse_compression_level(text: &str) -> u32 {
+    match text.parse::<u32>() {
+        Ok(level) if (MIN_LEVEL..=MAX_LEVEL).contains(&level) => level,
+        _ => u32::MAX,
+    }
 }
 
 fn setup_logging(verbose: bool) {
@@ -1470,12 +1495,18 @@ fn collect_filters(texts: &[String]) -> Vec<ReplayFilter> {
     filters
 }
 
+/// Reports whether `path` is an existing directory, printing the CLI error
+/// message when it is not.
+fn require_directory(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    print_err(&format!("Error: {} is not a directory", path_to_utf8(path)));
+    false
+}
+
 fn run_parse(options: &Options) -> i32 {
-    if !options.root_dir.is_dir() {
-        print_err(&format!(
-            "Error: {} is not a directory",
-            path_to_utf8(&options.root_dir)
-        ));
+    if !require_directory(&options.root_dir) {
         return 1;
     }
 
@@ -1504,11 +1535,13 @@ fn run_parse(options: &Options) -> i32 {
 }
 
 fn run_export(options: &Options) -> i32 {
-    if !options.root_dir.is_dir() {
+    if !(MIN_LEVEL..=MAX_LEVEL).contains(&options.compression_level) {
         print_err(&format!(
-            "Error: {} is not a directory",
-            path_to_utf8(&options.root_dir)
+            "Error: --compression-level must be an integer from {MIN_LEVEL} to {MAX_LEVEL}"
         ));
+        return 2;
+    }
+    if !require_directory(&options.root_dir) {
         return 1;
     }
     let _ = std::fs::create_dir_all(&options.output_dir);
@@ -1535,6 +1568,7 @@ fn run_export(options: &Options) -> i32 {
             &options.root_dir,
             &options.output_dir,
             options.force,
+            options.compression_level,
         ) {
             Ok(zip_path) => {
                 print_out(&format!("Exported: {}", path_to_utf8(&zip_path)));
@@ -1568,6 +1602,7 @@ fn run_export(options: &Options) -> i32 {
             &options.root_dir,
             &options.output_dir,
             options.force,
+            options.compression_level,
         ))
         .collect();
 
@@ -1597,11 +1632,7 @@ fn run_export(options: &Options) -> i32 {
 }
 
 fn run_import(options: &Options) -> i32 {
-    if !options.root_dir.is_dir() {
-        print_err(&format!(
-            "Error: {} is not a directory",
-            path_to_utf8(&options.root_dir)
-        ));
+    if !require_directory(&options.root_dir) {
         return 1;
     }
     if !options.zip_file.is_file() {

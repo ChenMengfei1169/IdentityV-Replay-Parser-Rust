@@ -1,13 +1,31 @@
 //! Export, import and statistics helpers, ported from the CLI script.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::thread;
 
 use crate::core::{ReplayInfo, update_vmap};
 use crate::log::log_warning;
-use crate::text::{ascii_lower, contains, path_from_utf8, path_to_utf8, sanitize_file_name};
+use crate::text::{
+    ascii_lower, contains, parse_signed_digits, path_from_utf8, path_to_utf8, sanitize_file_name,
+};
 use rayon::prelude::*;
 
-use crate::zip::{PreparedEntry, ZipReader, ZipWriter, list_tree_files, prepare_entry};
+use crate::zip::{
+    MAX_LEVEL, MIN_LEVEL, PreparedEntry, ZipReader, ZipWriter, list_tree_files, prepare_entry,
+};
+
+/// Number of completed members queued before back-pressure pauses workers.
+const EXPORT_PIPELINE_DEPTH: usize = 64;
+
+struct ExportJob {
+    replay: usize,
+    name: String,
+    path: PathBuf,
+}
 
 /// One parsed --filter key=value pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,8 +46,7 @@ fn strip(text: &str) -> String {
         .to_string()
 }
 
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
+fn push_json_escape(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -41,14 +58,14 @@ fn json_escape(text: &str) -> String {
             '\u{c}' => out.push_str("\\f"),
             _ => {
                 if (ch as u32) < 0x20 {
-                    out.push_str(&format!("\\u{:04x}", ch as u32));
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\u{:04x}", ch as u32);
                 } else {
                     out.push(ch);
                 }
             }
         }
     }
-    out
 }
 
 fn csv_field(text: &str) -> String {
@@ -107,14 +124,7 @@ pub fn parse_filter(text: &str) -> Result<ReplayFilter, FilterParseError> {
 
 /// Python int() for the escape filter: optional sign, then digits.
 fn parse_int(text: &str) -> Option<i64> {
-    let trimmed = text.trim();
-    let (negative, digits) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
+    let (negative, digits) = parse_signed_digits(text)?;
     let mut value: i64 = 0;
     for byte in digits.bytes() {
         value = value.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
@@ -186,22 +196,24 @@ fn zip_path_for(info: &ReplayInfo, output_dir: &Path) -> PathBuf {
 }
 
 /// Resolve replay folder names against the actual directory layout, which may
-/// be `<root>/<hash>` or `<root>/<account>/<hash>`.
-fn replay_folder_lookup(root_path: &Path) -> Vec<(String, PathBuf)> {
-    crate::core::find_replay_folders(root_path)
-        .into_iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_string_lossy().to_string();
-            Some((name, path))
-        })
-        .collect()
+/// be `<root>/<hash>` or `<root>/<account>/<hash>`. Build this once per export:
+/// walking the account tree again for every archive dominated small exports
+/// and caused avoidable filesystem calls.
+fn replay_folder_lookup(root_path: &Path) -> HashMap<String, PathBuf> {
+    let mut lookup = HashMap::new();
+    for path in crate::core::find_replay_folders(root_path) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        lookup
+            .entry(name.to_string_lossy().into_owned())
+            .or_insert(path);
+    }
+    lookup
 }
 
-fn resolve_replay_folder(lookup: &[(String, PathBuf)], folder_name: &str) -> Option<PathBuf> {
-    lookup
-        .iter()
-        .find(|(name, _)| name == folder_name)
-        .map(|(_, path)| path.clone())
+fn resolve_replay_folder(lookup: &HashMap<String, PathBuf>, folder_name: &str) -> Option<PathBuf> {
+    lookup.get(folder_name).cloned()
 }
 
 fn missing_folder_message(root_path: &Path, folder_name: &str) -> String {
@@ -211,30 +223,55 @@ fn missing_folder_message(root_path: &Path, folder_name: &str) -> String {
     )
 }
 
+fn zip_exists_message(zip_path: &Path) -> String {
+    format!(
+        "ZIP file already exists: {} (use --force to overwrite)",
+        path_to_utf8(zip_path)
+    )
+}
+
+/// Validates the level and looks up the replay folder inside `root_path`.
+fn resolve_export_source(
+    info: &ReplayInfo,
+    root_path: &Path,
+    level: u32,
+) -> Result<PathBuf, String> {
+    validate_export_level(level)?;
+    let lookup = replay_folder_lookup(root_path);
+    resolve_replay_folder(&lookup, &info.folder_name)
+        .ok_or_else(|| missing_folder_message(root_path, &info.folder_name))
+}
+
+/// Creates a fresh archive at `zip_path` holding the replay folder's tree.
+fn write_replay_archive(
+    info: &ReplayInfo,
+    folder_path: &Path,
+    zip_path: &Path,
+    level: u32,
+) -> Result<(), String> {
+    let mut writer =
+        ZipWriter::create(zip_path.to_path_buf()).map_err(|error| error.to_string())?;
+    writer
+        .add_directory_tree(folder_path, &format!("{}/", info.folder_name), level)
+        .map_err(|error| error.to_string())?;
+    writer.close().map_err(|error| error.to_string())
+}
+
 /// Write one replay folder as an archive below output_dir.
 pub fn export_replay_as_zip(
     info: &ReplayInfo,
     root_path: &Path,
     output_dir: &Path,
     force: bool,
+    level: u32,
 ) -> Result<PathBuf, String> {
-    let lookup = replay_folder_lookup(root_path);
-    let folder_path = resolve_replay_folder(&lookup, &info.folder_name)
-        .ok_or_else(|| missing_folder_message(root_path, &info.folder_name))?;
+    let folder_path = resolve_export_source(info, root_path, level)?;
     let zip_path = zip_path_for(info, output_dir);
     if zip_path.exists() && !force {
-        return Err(format!(
-            "ZIP file already exists: {} (use --force to overwrite)",
-            path_to_utf8(&zip_path)
-        ));
+        return Err(zip_exists_message(&zip_path));
     }
     let _ = std::fs::create_dir_all(output_dir);
-
-    let mut writer = ZipWriter::create(zip_path.clone());
-    writer
-        .add_directory_tree(&folder_path, &format!("{}/", info.folder_name))
-        .map_err(|error| error.to_string())?;
-    writer.close().map_err(|error| error.to_string())?;
+    write_replay_archive(info, &folder_path, &zip_path, level)?;
     Ok(zip_path)
 }
 
@@ -244,16 +281,12 @@ pub fn export_replay_to_zip_file(
     root_path: &Path,
     zip_path: &Path,
     force: bool,
+    level: u32,
 ) -> Result<(), String> {
-    let lookup = replay_folder_lookup(root_path);
-    let folder_path = resolve_replay_folder(&lookup, &info.folder_name)
-        .ok_or_else(|| missing_folder_message(root_path, &info.folder_name))?;
+    let folder_path = resolve_export_source(info, root_path, level)?;
     if zip_path.exists() {
         if !force {
-            return Err(format!(
-                "ZIP file already exists: {} (use --force to overwrite)",
-                path_to_utf8(zip_path)
-            ));
+            return Err(zip_exists_message(zip_path));
         }
         let _ = std::fs::remove_file(zip_path);
     }
@@ -262,35 +295,27 @@ pub fn export_replay_to_zip_file(
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut writer = ZipWriter::create(zip_path.to_path_buf());
-    writer
-        .add_directory_tree(&folder_path, &format!("{}/", info.folder_name))
-        .map_err(|error| error.to_string())?;
-    writer.close().map_err(|error| error.to_string())
+    write_replay_archive(info, &folder_path, zip_path, level)
 }
 
-/// Export many replays with one flat compression job list.
+/// Export many replays through a bounded compression/write pipeline.
 ///
-/// Compression dominates an export, so the work is spread over every file of
-/// every replay at once instead of nesting a per-replay parallel loop inside an
-/// outer one (which starves the pool on the last, largest archive). The archives
-/// are still assembled and written one at a time, in the caller's order, so the
-/// produced bytes and the caller-visible ordering do not change.
+/// File order is flattened first so archive member order remains deterministic.
+/// Compression runs on all workers while this thread writes each member as soon
+/// as every earlier member is ready, releasing its compressed buffer immediately.
 pub fn export_replays_as_zips(
     infos: &[ReplayInfo],
     root_path: &Path,
     output_dir: &Path,
     force: bool,
+    level: u32,
 ) -> Vec<Result<PathBuf, String>> {
-    struct Job {
-        replay: usize,
-        name: String,
-        path: PathBuf,
+    if let Err(message) = validate_export_level(level) {
+        return infos.iter().map(|_| Err(message.clone())).collect();
     }
-
     let mut failures: Vec<Option<String>> = vec![None; infos.len()];
     let mut archive_paths: Vec<PathBuf> = Vec::with_capacity(infos.len());
-    let mut jobs: Vec<Job> = Vec::new();
+    let mut jobs: Vec<ExportJob> = Vec::new();
     let lookup = replay_folder_lookup(root_path);
 
     for (index, info) in infos.iter().enumerate() {
@@ -304,62 +329,184 @@ pub fn export_replays_as_zips(
         };
         let zip_path = zip_path_for(info, output_dir);
         if zip_path.exists() && !force {
-            failures[index] = Some(format!(
-                "ZIP file already exists: {} (use --force to overwrite)",
-                path_to_utf8(&zip_path)
-            ));
+            failures[index] = Some(zip_exists_message(&zip_path));
             archive_paths.push(zip_path);
             continue;
         }
         let _ = std::fs::create_dir_all(output_dir);
         let files = list_tree_files(&folder_path, &format!("{}/", info.folder_name));
-        for (name, path) in &files {
-            jobs.push(Job {
+        for (name, path) in files {
+            jobs.push(ExportJob {
                 replay: index,
-                name: name.clone(),
-                path: path.clone(),
+                name,
+                path,
             });
         }
         archive_paths.push(zip_path);
     }
 
-    let prepared: Vec<Result<PreparedEntry, String>> = jobs
-        .par_iter()
-        .map(|job| prepare_entry(job.name.clone(), &job.path).map_err(|error| error.to_string()))
-        .collect();
+    let (sender, receiver) =
+        sync_channel::<(usize, Result<PreparedEntry, String>)>(EXPORT_PIPELINE_DEPTH);
+    let job_count = jobs.len();
+    let replay_by_job: Vec<usize> = jobs.iter().map(|job| job.replay).collect();
+    let jobs = Arc::new(jobs);
+    let worker_jobs = Arc::clone(&jobs);
+    let worker = thread::Builder::new()
+        .name("idv-zip-compressor".to_string())
+        .spawn(move || {
+            worker_jobs
+                .par_iter()
+                .enumerate()
+                .for_each_with(sender, |sender, (index, job)| {
+                    let result = (
+                        index,
+                        prepare_entry(job.name.clone(), &job.path, level)
+                            .map_err(|error| error.to_string()),
+                    );
+                    // Stop compressing once the writer has gone away.
+                    if sender.send(result).is_err() {
+                        return;
+                    }
+                });
+        })
+        .expect("cannot start compression worker");
 
-    // Hand each member back to its archive, preserving per-replay and in-replay
-    // order.
-    let mut per_replay: Vec<Vec<PreparedEntry>> = infos.iter().map(|_| Vec::new()).collect();
-    for (job, entry) in jobs.iter().zip(prepared) {
-        match entry {
-            Ok(entry) => per_replay[job.replay].push(entry),
-            Err(message) => {
-                if failures[job.replay].is_none() {
-                    failures[job.replay] = Some(message);
+    let mut results: Vec<Option<Result<PathBuf, String>>> = vec![None; infos.len()];
+    let mut current: Option<(usize, PathBuf, ZipWriter)> = None;
+    let files_per_replay = jobs
+        .iter()
+        .fold(vec![0usize; infos.len()], |mut counts, job| {
+            counts[job.replay] += 1;
+            counts
+        });
+    let mut next_job = 0usize;
+    let mut ready: BTreeMap<usize, Result<PreparedEntry, String>> = BTreeMap::new();
+    let mut pipeline_failed = false;
+    let mut local_failure = false;
+
+    while next_job < job_count && !pipeline_failed {
+        while !ready.contains_key(&next_job) {
+            match receiver.recv() {
+                Ok((index, entry)) => {
+                    ready.insert(index, entry);
+                }
+                Err(_) => {
+                    pipeline_failed = true;
+                    break;
+                }
+            }
+        }
+        while let Some(entry) = ready.remove(&next_job) {
+            let replay = replay_by_job[next_job];
+            next_job += 1;
+            if failures[replay].is_some() {
+                local_failure = true;
+                continue;
+            }
+            if current
+                .as_ref()
+                .is_some_and(|(owner, _, _)| *owner != replay)
+            {
+                finish_archive(&mut current, &mut results);
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(message) => {
+                    failures[replay] = Some(message);
+                    local_failure = true;
+                    if current
+                        .as_ref()
+                        .is_some_and(|(owner, _, _)| *owner == replay)
+                    {
+                        if let Some((_, _, writer)) = current.take() {
+                            drop(writer);
+                            results[replay] = Some(Err(failures[replay]
+                                .clone()
+                                .unwrap_or_else(|| "export was not completed".to_string())));
+                        }
+                    }
+                    continue;
+                }
+            };
+            if current.is_none() {
+                let zip_path = archive_paths[replay].clone();
+                match ZipWriter::create(zip_path.clone()) {
+                    Ok(writer) => current = Some((replay, zip_path, writer)),
+                    Err(error) => {
+                        failures[replay] = Some(error.to_string());
+                        local_failure = true;
+                        continue;
+                    }
+                }
+            }
+            if let Some((_, _, writer)) = current.as_mut()
+                && let Err(error) = writer.add_prepared_entry(entry)
+            {
+                failures[replay] = Some(error.to_string());
+                local_failure = true;
+                if let Some((_, _, writer)) = current.take() {
+                    drop(writer);
                 }
             }
         }
     }
 
-    let mut results: Vec<Result<PathBuf, String>> = Vec::with_capacity(infos.len());
+    drop(receiver);
+    let worker_ok = worker.join().is_ok();
+    finish_archive(&mut current, &mut results);
+    let pipeline_failed =
+        pipeline_failed || !worker_ok || (results.iter().any(Option::is_none) && !local_failure);
+
     for index in 0..infos.len() {
-        if let Some(message) = failures[index].take() {
-            results.push(Err(message));
+        if results[index].is_some() {
+            continue;
+        }
+        if let Some(message) = failures[index].clone() {
+            results[index] = Some(Err(message));
+            continue;
+        }
+        if pipeline_failed && files_per_replay[index] > 0 {
+            results[index] = Some(Err("export was not completed".to_string()));
             continue;
         }
         let zip_path = archive_paths[index].clone();
-        let members = std::mem::take(&mut per_replay[index]);
-        let mut writer = ZipWriter::create(zip_path.clone());
-        writer.add_prepared(&members);
-        results.push(
-            writer
+        results[index] = Some(match ZipWriter::create(zip_path.clone()) {
+            Ok(mut writer) => writer
                 .close()
-                .map(|()| zip_path.clone())
+                .map(|()| zip_path)
                 .map_err(|error| error.to_string()),
-        );
+            Err(error) => Err(error.to_string()),
+        });
     }
     results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err("export was not completed".to_string())))
+        .collect()
+}
+
+fn finish_archive(
+    current: &mut Option<(usize, PathBuf, ZipWriter)>,
+    results: &mut [Option<Result<PathBuf, String>>],
+) {
+    let Some((index, path, mut writer)) = current.take() else {
+        return;
+    };
+    results[index] = Some(
+        writer
+            .close()
+            .map(|()| path)
+            .map_err(|error| error.to_string()),
+    );
+}
+
+fn validate_export_level(level: u32) -> Result<(), String> {
+    if (MIN_LEVEL..=MAX_LEVEL).contains(&level) {
+        Ok(())
+    } else {
+        Err(format!(
+            "compression level must be between {MIN_LEVEL} and {MAX_LEVEL}"
+        ))
+    }
 }
 
 /// The hash prefix of a hash(...).zip file name.
@@ -530,10 +677,15 @@ pub fn statistics_json_text(replays: &[ReplayInfo]) -> String {
             ("result", &replay.result_str),
             ("map", &replay.map_name),
         ] {
-            out.push_str(&format!("    \"{}\": \"{}\",", key, json_escape(value)));
+            out.push_str("    \"");
+            out.push_str(key);
+            out.push_str("\": \"");
+            push_json_escape(&mut out, value);
+            out.push_str("\",");
             out.push_str(NEWLINE);
         }
-        out.push_str(&format!("    \"escape_count\": {}", replay.escape_count));
+        out.push_str("    \"escape_count\": ");
+        out.push_str(&replay.escape_count.to_string());
         out.push_str(NEWLINE);
         out.push_str("  }");
     }
@@ -542,44 +694,52 @@ pub fn statistics_json_text(replays: &[ReplayInfo]) -> String {
     out
 }
 
+/// Appends one CSV record, quoting fields as needed, ending with CRLF.
+fn push_csv_row(out: &mut String, fields: &[&str]) {
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&csv_field(field));
+    }
+    out.push_str("\r\n");
+}
+
 /// utf-8-sig CSV with CRLF rows.
 pub fn statistics_csv_text(replays: &[ReplayInfo], bom: bool) -> String {
     let mut out = String::new();
     if bom {
         out.push('\u{feff}');
     }
-    out.push_str(&csv_field("文件夹哈希"));
-    out.push(',');
-    out.push_str(&csv_field("游戏模式"));
-    out.push(',');
-    out.push_str(&csv_field("日期"));
-    out.push(',');
-    out.push_str(&csv_field("时间"));
-    out.push(',');
-    out.push_str(&csv_field("结果"));
-    out.push(',');
-    out.push_str(&csv_field("地图"));
-    out.push(',');
-    out.push_str(&csv_field("逃生人数"));
-    out.push_str("\r\n");
+    push_csv_row(
+        &mut out,
+        &[
+            "文件夹哈希",
+            "游戏模式",
+            "日期",
+            "时间",
+            "结果",
+            "地图",
+            "逃生人数",
+        ],
+    );
     for replay in replays {
         if replay.is_error() {
             continue;
         }
-        out.push_str(&csv_field(&replay.folder_name));
-        out.push(',');
-        out.push_str(&csv_field(&replay.mode_name));
-        out.push(',');
-        out.push_str(&csv_field(&replay.date_str));
-        out.push(',');
-        out.push_str(&csv_field(&replay.time_str));
-        out.push(',');
-        out.push_str(&csv_field(&replay.result_str));
-        out.push(',');
-        out.push_str(&csv_field(&replay.map_name));
-        out.push(',');
-        out.push_str(&replay.escape_count.to_string());
-        out.push_str("\r\n");
+        let escapes = replay.escape_count.to_string();
+        push_csv_row(
+            &mut out,
+            &[
+                &replay.folder_name,
+                &replay.mode_name,
+                &replay.date_str,
+                &replay.time_str,
+                &replay.result_str,
+                &replay.map_name,
+                &escapes,
+            ],
+        );
     }
     out
 }
@@ -587,6 +747,18 @@ pub fn statistics_csv_text(replays: &[ReplayInfo], bom: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replay_info(folder: &str) -> ReplayInfo {
+        ReplayInfo {
+            folder_name: folder.to_string(),
+            mode_name: "m".to_string(),
+            date_str: "d".to_string(),
+            time_str: "t".to_string(),
+            result_str: "r".to_string(),
+            map_name: "x".to_string(),
+            ..ReplayInfo::default()
+        }
+    }
 
     #[test]
     fn filters_split_on_the_first_equals_sign() {
@@ -642,5 +814,107 @@ mod tests {
         let text = statistics_json_text(&[info]);
         assert!(text.starts_with("[\r\n  {\r\n"));
         assert!(text.ends_with("\r\n]"));
+    }
+
+    #[test]
+    fn batch_export_resolves_one_nested_account_layout() {
+        let base = std::env::temp_dir().join(format!("idv_batch_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let account = base.join("306779587");
+        let first = account.join("first_hash");
+        let second = account.join("second_hash");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("game_info.txt"), b"not parsed here").unwrap();
+        std::fs::write(first.join("part.bin"), b"first").unwrap();
+        std::fs::write(second.join("game_info.txt"), b"not parsed here").unwrap();
+        std::fs::write(second.join("part.bin"), b"second").unwrap();
+
+        let infos = [replay_info("first_hash"), replay_info("second_hash")];
+        let output = base.join("out");
+        let results =
+            export_replays_as_zips(&infos, &base, &output, true, crate::zip::DEFAULT_LEVEL);
+        assert_eq!(results.len(), 2);
+
+        for (info, result) in infos.iter().zip(results) {
+            let zip_path = result.expect("batch export");
+            let reader = ZipReader::open(&zip_path).expect("read archive");
+            assert!(
+                reader
+                    .find(&format!("{}/game_info.txt", info.folder_name))
+                    .is_some()
+            );
+            assert!(
+                reader
+                    .find(&format!("{}/part.bin", info.folder_name))
+                    .is_some()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_failed_member_does_not_discard_other_archives() {
+        let base =
+            std::env::temp_dir().join(format!("idv_batch_partial_failure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let account = base.join("306779587");
+        for name in ["first_hash", "second_hash", "third_hash"] {
+            let folder = account.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("game_info.txt"), b"not parsed here").unwrap();
+            std::fs::write(folder.join("part.bin"), name.as_bytes()).unwrap();
+        }
+
+        let infos: Vec<ReplayInfo> = ["first_hash", "second_hash", "third_hash"]
+            .into_iter()
+            .map(replay_info)
+            .collect();
+
+        let output = base.join("out");
+        let mut results =
+            export_replays_as_zips(&infos, &base, &output, true, crate::zip::DEFAULT_LEVEL);
+        assert!(results.iter().all(Result::is_ok));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let second_member = account.join("second_hash").join("part.bin");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&second_member)
+                .unwrap();
+            results =
+                export_replays_as_zips(&infos, &base, &output, true, crate::zip::DEFAULT_LEVEL);
+            assert!(results[1].is_err());
+            assert!(results[0].is_ok());
+            assert!(results[2].is_ok());
+            drop(lock);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_containing_only_metadata_still_publishes_archive() {
+        let base =
+            std::env::temp_dir().join(format!("idv_batch_empty_replay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let empty = base.join("empty_hash");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("game_info.txt"), b"not parsed here").unwrap();
+        let info = replay_info("empty_hash");
+        let results = export_replays_as_zips(
+            &[info],
+            &base,
+            &base.join("out"),
+            true,
+            crate::zip::DEFAULT_LEVEL,
+        );
+        let zip_path = results[0].as_ref().expect("empty replay archive");
+        let reader = ZipReader::open(zip_path).unwrap();
+        assert!(reader.find("empty_hash/game_info.txt").is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

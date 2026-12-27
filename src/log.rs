@@ -178,40 +178,15 @@ pub fn log_error(message: &str) {
     log_message(LogLevel::Error, message);
 }
 
-#[cfg(windows)]
-#[repr(C)]
-struct SystemTimeParts {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetLocalTime(out: *mut SystemTimeParts);
-}
-
 /// Local wall clock as (year, month, day, hour, minute, second).
 #[cfg(windows)]
 fn local_time(_epoch_seconds: i64) -> (i32, u32, u32, u32, u32, u32) {
-    let mut parts = SystemTimeParts {
-        year: 0,
-        month: 0,
-        day_of_week: 0,
-        day: 0,
-        hour: 0,
-        minute: 0,
-        second: 0,
-        milliseconds: 0,
+    let parts = {
+        let mut parts = crate::sys_time::SystemTimeParts::ZERO;
+        // SAFETY: GetLocalTime writes exactly one SYSTEMTIME into a valid pointer.
+        unsafe { crate::sys_time::GetLocalTime(&mut parts) };
+        parts
     };
-    // SAFETY: GetLocalTime writes exactly one SYSTEMTIME into a valid pointer.
-    unsafe { GetLocalTime(&mut parts) };
     (
         i32::from(parts.year),
         u32::from(parts.month),

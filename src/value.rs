@@ -29,8 +29,8 @@ pub enum Value {
 /// An object pickled by reference: GLOBAL + REDUCE + BUILD.
 #[derive(Clone)]
 pub struct Instance {
-    pub module: String,
-    pub name: String,
+    pub module: SmolStr,
+    pub name: SmolStr,
     pub state: Option<Value>,
 }
 

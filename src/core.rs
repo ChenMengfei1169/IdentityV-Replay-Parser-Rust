@@ -4,6 +4,7 @@
 //! because the CLI prints them verbatim and the regression suite compares them
 //! against CPython.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -13,8 +14,8 @@ use crate::log::{
     capture_start, capture_take, emit_captured, log_debug, log_error, log_info, log_warning,
 };
 use crate::names::{find_genius_name, find_map_name, find_mode_name, is_escape_res_type};
-use crate::pickle::{pickle_to_file, unpickle_file};
-use crate::text::{path_to_utf8, split};
+use crate::pickle::{pickle_to_file, unpickle, unpickle_file};
+use crate::text::{parse_signed_digits, path_to_utf8, split};
 use crate::value::{Dict, Value, py_repr, py_str};
 
 /// The game file name every replay folder must contain.
@@ -111,15 +112,42 @@ impl ReplayParser {
         })
     }
 
+    fn from_discovered(folder_path: PathBuf) -> ReplayParser {
+        ReplayParser {
+            folder_path,
+            game_data: None,
+        }
+    }
+
     pub fn parse_game_info(&mut self) -> ReplayResult<()> {
         let info_path = self.folder_path.join(GAME_INFO);
-        if !info_path.is_file() {
-            return Err(ReplayError::new(format!(
+        // A single open handle supplies both the file-type check and size
+        // used to preallocate. The previous implementation used extra path
+        // metadata calls for every replay in a batch.
+        let missing = || {
+            ReplayError::new(format!(
                 "Missing game_info.txt in {}",
                 path_to_utf8(&self.folder_path)
+            ))
+        };
+        let mut file = match std::fs::File::open(&info_path) {
+            Ok(file) => file,
+            Err(_) => return Err(missing()),
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return Err(missing()),
+        };
+        let mut data = Vec::with_capacity(metadata.len() as usize);
+        if let Err(error) = file.read_to_end(&mut data) {
+            return Err(ReplayError::new(format!(
+                "Failed to unpickle {}: cannot open {}: {}",
+                path_to_utf8(&info_path),
+                path_to_utf8(&info_path),
+                error
             )));
         }
-        match unpickle_file(&info_path) {
+        match unpickle(&data) {
             Ok(data) => {
                 self.game_data = Some(data);
                 Ok(())
@@ -159,25 +187,18 @@ impl ReplayParser {
     pub fn get_escape_count(&self) -> ReplayResult<i64> {
         let data = self.game_dict()?;
         let mut count = 0;
-        if let Some(players) = data.find("all_player_result")
-            && let Some(list) = players.as_list()
-        {
-            for player in list {
-                let Some(entry) = player.as_dict() else {
-                    continue;
-                };
-                let Some(unit_type) = entry.find("utype") else {
-                    continue;
-                };
-                let Some(res_type) = entry.find("res_type") else {
-                    continue;
-                };
-                if unit_type.as_int_or(-1) != 2 {
-                    continue;
-                }
-                if res_type.is_int() && is_escape_res_type(res_type.as_int_or(-1)) {
-                    count += 1;
-                }
+        for entry in player_result_dicts(data) {
+            let Some(unit_type) = entry.find("utype") else {
+                continue;
+            };
+            let Some(res_type) = entry.find("res_type") else {
+                continue;
+            };
+            if unit_type.as_int_or(-1) != 2 {
+                continue;
+            }
+            if res_type.is_int() && is_escape_res_type(res_type.as_int_or(-1)) {
+                count += 1;
             }
         }
         Ok(count)
@@ -265,10 +286,10 @@ impl ReplayParser {
         // The original evaluates the getters in this order, so the first failing
         // one decides the error message.
         let (date_str, time_str) = self.get_date_time()?;
-        let result_str = self.get_result_text()?;
+        let escape_count = self.get_escape_count()?;
+        let result_str = format!("{}跑", escape_count);
         let map_name = self.get_map_name()?;
         let mode_name = self.get_mode_name()?;
-        let escape_count = self.get_escape_count()?;
         let display_line = format!("{}-{}-{}-{}", date_str, time_str, result_str, map_name);
         let info = ReplayInfo {
             folder_name: folder_name(&self.folder_path),
@@ -294,23 +315,16 @@ impl ReplayParser {
         // unique_id (as str) -> player_name, kept in file order so a duplicate id
         // resolves the way the Python dict does (last assignment wins).
         let mut name_map: Vec<(String, String)> = Vec::new();
-        if let Some(players) = data.find("all_player_result")
-            && let Some(list) = players.as_list()
-        {
-            for player in list {
-                let Some(entry) = player.as_dict() else {
-                    continue;
-                };
-                let key = match entry.find("unique_id") {
-                    Some(value) => py_str(value),
-                    None => String::new(),
-                };
-                let name = match entry.find("player_name") {
-                    Some(value) => py_str(value),
-                    None => "未知".to_string(),
-                };
-                name_map.push((key, name));
-            }
+        for entry in player_result_dicts(data) {
+            let key = match entry.find("unique_id") {
+                Some(value) => py_str(value),
+                None => String::new(),
+            };
+            let name = match entry.find("player_name") {
+                Some(value) => py_str(value),
+                None => "未知".to_string(),
+            };
+            name_map.push((key, name));
         }
         let lookup_name = |key: &str| -> String {
             let mut found = "未知".to_string();
@@ -322,6 +336,10 @@ impl ReplayParser {
             found
         };
 
+        // Genius data is keyed by real account id; AI-controlled units (for
+        // example a bot hunter) only appear in `all_player_result` and have no
+        // talent pages. Remember their pids so they can be appended below.
+        let mut covered_pids: Vec<i64> = Vec::new();
         let Some(genius_data) = data.find("genius_data").and_then(Value::as_dict) else {
             return Ok(out);
         };
@@ -339,6 +357,9 @@ impl ReplayParser {
             };
             info.unit_type = int_field(entry, "unit_type", 0);
             let unit_type = info.unit_type;
+            if let Some(pid) = entry.find("pid").and_then(Value::as_int) {
+                covered_pids.push(pid);
+            }
 
             let mut pages: Vec<(i64, &Value)> = Vec::new();
             if let Some(show) = entry.find("show_genius_dict").and_then(Value::as_dict) {
@@ -379,8 +400,43 @@ impl ReplayParser {
             }
             out.push(info);
         }
+        for entry in player_result_dicts(data) {
+            let unique_id = match entry.find("unique_id") {
+                Some(value) if !value.is_none() => py_str(value),
+                _ => String::new(),
+            };
+            let pid = entry.find("pid").and_then(Value::as_int);
+            let known = if unique_id.is_empty() {
+                pid.is_some_and(|pid| covered_pids.contains(&pid))
+            } else {
+                out.iter().any(|player| player.unique_id == unique_id)
+            };
+            let unit_type = entry.find("utype").and_then(Value::as_int).unwrap_or(0);
+            if known || !matches!(unit_type, 1 | 2) {
+                continue;
+            }
+            let player_name = match entry.find("player_name") {
+                Some(value) => py_str(value),
+                None => "未知".to_string(),
+            };
+            out.push(PlayerGeniusInfo {
+                unique_id,
+                player_name,
+                unit_type,
+                talents_pages: Vec::new(),
+            });
+        }
         Ok(out)
     }
+}
+
+/// Iterates the dict entries of `all_player_result`, skipping malformed items.
+fn player_result_dicts(data: &Dict) -> impl Iterator<Item = &Dict> {
+    data.find("all_player_result")
+        .and_then(Value::as_list)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_dict)
 }
 
 /// A dictionary entry that is present and not None, like dict.get(key) is not None.
@@ -413,17 +469,12 @@ fn parse_game_save_time(save_time: &str, parts: &[String]) -> Result<(String, St
 
 /// Python's int(text): surrounding whitespace, an optional sign, digits only.
 fn parse_python_int(text: &str) -> Result<i64, String> {
-    let trimmed = text.trim();
-    let (negative, digits) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    let Some((negative, digits)) = parse_signed_digits(text) else {
         return Err(format!(
             "invalid literal for int() with base 10: '{}'",
             text
         ));
-    }
+    };
     let mut value: i64 = 0;
     for byte in digits.bytes() {
         value = value
@@ -483,33 +534,53 @@ pub fn find_replay_folders(root: &Path) -> Vec<PathBuf> {
 /// Parse every replay folder, turning failures into an ERROR entry.
 pub fn parse_all_replays(root: &Path) -> Vec<ReplayInfo> {
     let folders = find_replay_folders(root);
+    parse_replay_folders_with_scoped_pool(&folders)
+}
+
+/// Parse an already discovered, ordered list of replay folders.
+///
+/// The GUI discovers paths once so it can associate every result with the
+/// original folder; sharing this routine keeps its parsing and logging
+/// semantics identical to the CLI without a second directory walk.
+pub fn parse_replay_folders(folders: &[PathBuf]) -> Vec<ReplayInfo> {
+    parse_replay_folders_with_pool(folders, false)
+}
+
+/// Parses with a bounded dedicated pool instead of the global rayon pool so
+/// interactive GUI frames keep CPU headroom during a full-directory refresh.
+pub fn parse_replay_folders_background(folders: &[PathBuf]) -> Vec<ReplayInfo> {
+    parse_replay_folders_with_pool(folders, true)
+}
+
+fn parse_replay_folders_with_scoped_pool(folders: &[PathBuf]) -> Vec<ReplayInfo> {
+    parse_replay_folders_with_pool(folders, true)
+}
+
+fn parse_replay_folders_with_pool(folders: &[PathBuf], scoped: bool) -> Vec<ReplayInfo> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    if scoped && folders.len() > 1 {
+        let workers = parse_worker_count();
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("idv-parse-{index}"))
+            .build()
+        {
+            return pool.install(|| parse_replay_folders_parallel(folders));
+        }
+    }
+    parse_replay_folders_parallel(folders)
+}
+
+fn parse_replay_folders_parallel(folders: &[PathBuf]) -> Vec<ReplayInfo> {
     // Each replay is an independent pickle read plus a handful of lookups, so
     // the work spreads cleanly across cores. Results and log lines are collected
     // per folder and replayed in directory order afterward, which keeps stdout
     // and the log file byte-identical to a sequential run.
     let parsed: Vec<(ReplayInfo, Vec<(crate::log::LogLevel, String)>)> = folders
         .par_iter()
-        .map(|folder| {
-            capture_start();
-            let info = match ReplayParser::new(folder).and_then(|mut parser| {
-                parser.parse_game_info()?;
-                parser.get_all_info()
-            }) {
-                Ok(info) => info,
-                Err(error) => {
-                    let info = ReplayInfo {
-                        folder_name: folder_name(folder),
-                        mode_name: "ERROR".to_string(),
-                        escape_count: -1,
-                        display_line: format!("ERROR: {}", error),
-                        ..ReplayInfo::default()
-                    };
-                    log_error(&format!("Failed to parse {}: {}", info.folder_name, error));
-                    info
-                }
-            };
-            (info, capture_take())
-        })
+        .map(|folder| parse_one_replay(folder))
         .collect();
 
     let mut results = Vec::with_capacity(parsed.len());
@@ -520,6 +591,47 @@ pub fn parse_all_replays(root: &Path) -> Vec<ReplayInfo> {
         results.push(info);
     }
     results
+}
+
+fn parse_worker_count() -> usize {
+    let explicit = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|count| *count > 0);
+    if let Some(count) = explicit {
+        return count;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    // Parsing is dominated by tiny reads and lookup work. Five workers avoid
+    // waking all eight SMT lanes while hiding the longest file in each batch.
+    workers.min(5).max(1)
+}
+
+fn parse_one_replay(folder: &Path) -> (ReplayInfo, Vec<(crate::log::LogLevel, String)>) {
+    capture_start();
+    let info = match parse_replay_info(folder) {
+        Ok(info) => info,
+        Err(error) => {
+            let info = ReplayInfo {
+                folder_name: folder_name(folder),
+                mode_name: "ERROR".to_string(),
+                escape_count: -1,
+                display_line: format!("ERROR: {}", error),
+                ..ReplayInfo::default()
+            };
+            log_error(&format!("Failed to parse {}: {}", info.folder_name, error));
+            info
+        }
+    };
+    (info, capture_take())
+}
+
+fn parse_replay_info(folder: &Path) -> ReplayResult<ReplayInfo> {
+    let mut parser = ReplayParser::from_discovered(folder.to_path_buf());
+    parser.parse_game_info()?;
+    parser.get_all_info()
 }
 
 /// Total size of every regular file below the folder, in bytes.
@@ -533,7 +645,9 @@ pub fn calculate_folder_size(folder: &Path) -> u64 {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            match std::fs::metadata(&path) {
+            // DirEntry metadata comes from the directory enumeration on
+            // Windows, while fs::metadata opens another handle for every file.
+            match entry.metadata() {
                 Ok(meta) if meta.is_dir() => stack.push(path),
                 Ok(meta) if meta.is_file() => total = total.saturating_add(meta.len()),
                 _ => {}
@@ -733,40 +847,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SystemTimeParts {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FiletimeParts {
-    low: u32,
-    high: u32,
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn TzSpecificLocalTimeToSystemTime(
-        time_zone: *const u8,
-        local: *const SystemTimeParts,
-        utc: *mut SystemTimeParts,
-    ) -> i32;
-    fn SystemTimeToFileTime(
-        system_time: *const SystemTimeParts,
-        file_time: *mut FiletimeParts,
-    ) -> i32;
-}
+use crate::sys_time::{
+    FiletimeParts, SystemTimeParts, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
+};
 
 /// Convert a local wall clock reading to seconds since the Unix epoch, the way
 /// datetime.timestamp() does for a naive datetime.
@@ -854,6 +937,44 @@ mod tests {
             Value::from_list(vec![Value::from_dict(escaped), Value::from_dict(hunter)]),
         );
         Value::from_dict(info)
+    }
+
+    #[test]
+    fn bot_hunter_without_genius_data_is_still_listed() {
+        // AI-controlled hunters have no `genius_data` entry and their
+        // `unique_id` is missing; they must still show up in the player list.
+        let mut data = Dict::new();
+        let mut survivor = Dict::new();
+        survivor.set_str("pid", Value::Int(87));
+        survivor.set_str("utype", Value::Int(2));
+        survivor.set_str("player_name", Value::from_str("C3DF"));
+        survivor.set_str("unique_id", Value::from_str("306779587"));
+        let mut hunter = Dict::new();
+        hunter.set_str("pid", Value::Int(66));
+        hunter.set_str("utype", Value::Int(1));
+        hunter.set_str("player_name", Value::from_str("夏涵俊杰"));
+        hunter.set_str("unique_id", Value::None);
+        data.set_str(
+            "all_player_result",
+            Value::from_list(vec![Value::from_dict(hunter), Value::from_dict(survivor)]),
+        );
+        let mut genius_entry = Dict::new();
+        genius_entry.set_str("pid", Value::Int(87));
+        genius_entry.set_str("unit_type", Value::Int(2));
+        let mut genius_data = Dict::new();
+        genius_data.set_str("306779587", Value::from_dict(genius_entry));
+        data.set_str("genius_data", Value::from_dict(genius_data));
+
+        let parser = parser_from_value(Value::from_dict(data));
+        let players = parser.get_players_genius().unwrap();
+        assert_eq!(players.len(), 2, "bot hunter must be appended once");
+        assert_eq!(players[0].unique_id, "306779587");
+        assert_eq!(players[0].unit_type, 2);
+        let bot = &players[1];
+        assert_eq!(bot.unique_id, "");
+        assert_eq!(bot.player_name, "夏涵俊杰");
+        assert_eq!(bot.unit_type, 1);
+        assert!(bot.talents_pages.is_empty());
     }
 
     #[test]

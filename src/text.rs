@@ -59,6 +59,53 @@ pub fn display_width(text: &str) -> usize {
     text.chars().count()
 }
 
+/// Splits Python's `int(text)` syntax into `(negative, digits)` when the
+/// trimmed text is an optional sign followed by one or more ASCII digits.
+pub(crate) fn parse_signed_digits(text: &str) -> Option<(bool, &str)> {
+    let trimmed = text.trim();
+    let (negative, digits) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((negative, digits))
+}
+
+/// Appends `text` while keeping `out` at or below `limit` bytes, cutting only
+/// on a UTF-8 character boundary.
+#[inline(always)]
+pub(crate) fn push_bounded(out: &mut String, text: &str, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let remain = limit - out.len();
+    if text.len() <= remain {
+        out.push_str(text);
+        return;
+    }
+    let mut cut = remain;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&text[..cut]);
+}
+
+/// Truncates `out` to `limit` bytes on a UTF-8 character boundary and marks the
+/// cut with an ellipsis.
+pub(crate) fn truncate_bounded(out: &mut String, limit: usize) {
+    if out.len() <= limit {
+        return;
+    }
+    let mut cut = limit;
+    while cut > 0 && !out.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.truncate(cut);
+    out.push('…');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

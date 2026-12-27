@@ -6,8 +6,9 @@
 //! the UTF-8 name flag, and an entry order that follows the directory walk.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(feature = "native-deflate"))]
 use flate2::Compression;
@@ -77,15 +78,6 @@ fn append_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> ZipResult<()> {
-    let mut stream = File::create(path)
-        .map_err(|_| ZipError::new(format!("cannot write {}", path_to_utf8(path))))?;
-    stream
-        .write_all(bytes)
-        .map_err(|_| ZipError::new(format!("failed to write {}", path_to_utf8(path))))?;
-    Ok(())
-}
-
 fn read_whole_file(path: &Path) -> ZipResult<Vec<u8>> {
     let mut stream = open_file(path)?;
     let size = stream
@@ -97,6 +89,43 @@ fn read_whole_file(path: &Path) -> ZipResult<Vec<u8>> {
         .read_to_end(&mut content)
         .map_err(|_| ZipError::new(format!("cannot read {}", path_to_utf8(path))))?;
     Ok(content)
+}
+
+fn write_error(path: &Path) -> ZipError {
+    ZipError::new(format!("failed to write {}", path_to_utf8(path)))
+}
+
+fn create_partial_file(path: &Path) -> ZipResult<(PathBuf, File)> {
+    #[cfg(windows)]
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+    for attempt in 0..64 {
+        let mut name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "archive.zip".into());
+        name.push(format!(
+            ".{}.{}.{}.partial",
+            std::process::id(),
+            nonce,
+            attempt
+        ));
+        let partial = path.with_file_name(name);
+        match File::create_new(&partial) {
+            Ok(file) => return Ok((partial, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(ZipError::new(format!(
+                    "cannot write {}",
+                    path_to_utf8(path)
+                )));
+            }
+        }
+    }
+    Err(ZipError::new(format!(
+        "cannot create temporary archive for {}",
+        path_to_utf8(path)
+    )))
 }
 
 fn open_file(path: &Path) -> ZipResult<File> {
@@ -180,8 +209,56 @@ pub fn zlib_inflate(input: &[u8]) -> ZipResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Raw inflate into a buffer sized from the ZIP central directory.
+///
+/// The default build uses the already-linked C libdeflate backend, which can
+/// write straight into the final allocation and avoids the growing buffer used
+/// by a streaming decoder. The pure-Rust build keeps the portable fallback.
+fn zlib_inflate_sized(input: &[u8], size: usize) -> ZipResult<Vec<u8>> {
+    #[cfg(feature = "native-deflate")]
+    {
+        use std::cell::RefCell;
+
+        use libdeflater::Decompressor;
+
+        thread_local! {
+            static DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
+        }
+
+        let mut out = vec![0u8; size];
+        let written = DECOMPRESSOR.with(|cell| {
+            cell.borrow_mut()
+                .deflate_decompress(input, &mut out)
+                .map_err(|_| ZipError::new("inflate failed"))
+        })?;
+        out.truncate(written);
+        Ok(out)
+    }
+    #[cfg(not(feature = "native-deflate"))]
+    {
+        let mut decoder = flate2::read::DeflateDecoder::new(input);
+        let mut out = Vec::with_capacity(size);
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|_| ZipError::new("inflate failed"))?;
+        Ok(out)
+    }
+}
+
 /// The compression level CPython and zlib call the default.
 pub const DEFAULT_LEVEL: u32 = 6;
+pub const MIN_LEVEL: u32 = 0;
+pub const MAX_LEVEL: u32 = 9;
+
+fn validate_level(level: u32) -> ZipResult<()> {
+    if (MIN_LEVEL..=MAX_LEVEL).contains(&level) {
+        Ok(())
+    } else {
+        Err(ZipError::new(format!(
+            "compression level must be between {MIN_LEVEL} and {MAX_LEVEL}"
+        )))
+    }
+}
 
 // --- reader -----------------------------------------------------------------
 
@@ -289,7 +366,7 @@ impl ZipReader {
         let payload = self.payload(entry)?;
         match entry.method {
             0 => Ok(payload.to_vec()),
-            8 => zlib_inflate(payload),
+            8 => zlib_inflate_sized(payload, entry.uncompressed_size as usize),
             other => Err(ZipError::new(format!(
                 "unsupported ZIP compression method {} for {}",
                 other, entry.name
@@ -347,9 +424,11 @@ impl ZipReader {
                 payload.len() as u64
             }
             8 => {
-                let mut decoder = flate2::read::DeflateDecoder::new(payload);
-                std::io::copy(&mut decoder, &mut out)
-                    .map_err(|_| ZipError::new(format!("failed to extract {}", entry.name)))?
+                let content = zlib_inflate_sized(payload, entry.uncompressed_size as usize)
+                    .map_err(|_| ZipError::new(format!("failed to extract {}", entry.name)))?;
+                out.write_all(&content)
+                    .map_err(|_| ZipError::new(format!("failed to extract {}", entry.name)))?;
+                content.len() as u64
             }
             other => {
                 return Err(ZipError::new(format!(
@@ -414,12 +493,24 @@ pub struct PreparedEntry {
     pub stored: Vec<u8>,
 }
 
-fn prepare_file(path: &Path) -> ZipResult<PreparedFile> {
+impl PreparedEntry {
+    fn from_prepared(name: String, prepared: PreparedFile) -> PreparedEntry {
+        PreparedEntry {
+            name,
+            method: prepared.method,
+            crc32: prepared.crc32,
+            size: prepared.size,
+            stored: prepared.stored,
+        }
+    }
+}
+
+fn prepared_file(content: Vec<u8>, level: u32) -> ZipResult<PreparedFile> {
+    validate_level(level)?;
     // Read the file in one go, then checksum and deflate the buffer. Feeding the
     // compressor in 256 KiB chunks looked cheaper but measured 25-40% slower on
     // this data: zlib restarts its match search at every flush boundary, so the
     // long repeated blocks stop matching across chunks.
-    let content = read_whole_file(path)?;
     if content.is_empty() {
         return Ok(PreparedFile {
             method: 0,
@@ -432,30 +523,38 @@ fn prepare_file(path: &Path) -> ZipResult<PreparedFile> {
         method: 8,
         crc32: zip_crc32(&content),
         size: content.len(),
-        stored: zlib_deflate(&content, DEFAULT_LEVEL)?,
+        stored: zlib_deflate(&content, level)?,
     })
 }
 
-/// Collects entries in memory and writes the archive on close.
+/// Streams members to a temporary archive and atomically publishes it on close.
 pub struct ZipWriter {
     path: PathBuf,
-    body: Vec<u8>,
+    partial: PathBuf,
+    output: Option<BufWriter<File>>,
+    bytes_written: u64,
     directory: Vec<u8>,
     entries: Vec<ZipEntry>,
     closed: bool,
+    published: bool,
 }
 
 impl ZipWriter {
-    pub fn create(path: impl Into<PathBuf>) -> ZipWriter {
+    pub fn create(path: impl Into<PathBuf>) -> ZipResult<ZipWriter> {
         let path = path.into();
         make_parent_dirs(&path);
-        ZipWriter {
+        let (partial, file) = create_partial_file(&path)?;
+        let output = BufWriter::with_capacity(256 * 1024, file);
+        Ok(ZipWriter {
             path,
-            body: Vec::new(),
+            partial,
+            output: Some(output),
+            bytes_written: 0,
             directory: Vec::new(),
             entries: Vec::new(),
             closed: false,
-        }
+            published: false,
+        })
     }
 
     /// Append the whole tree below source_root under the given archive prefix.
@@ -463,65 +562,75 @@ impl ZipWriter {
     /// The tree is walked first so the entry order stays reproducible, then the
     /// files are read and compressed in parallel: deflate is a pure function, so
     /// the produced bytes do not depend on how the work is spread across threads.
-    pub fn add_directory_tree(&mut self, source_root: &Path, prefix: &str) -> ZipResult<usize> {
-        let mut pending: Vec<(String, PathBuf)> = Vec::new();
-        collect_tree(source_root, source_root, prefix, &mut pending);
-
-        let prepared: Vec<ZipResult<PreparedFile>> = pending
+    pub fn add_directory_tree(
+        &mut self,
+        source_root: &Path,
+        prefix: &str,
+        level: u32,
+    ) -> ZipResult<usize> {
+        validate_level(level)?;
+        let pending = list_tree_files(source_root, prefix);
+        self.entries.reserve(pending.len());
+        self.directory.reserve(pending.len() * 64);
+        let prepared: Vec<ZipResult<PreparedEntry>> = pending
             .par_iter()
-            .map(|(_, path)| prepare_file(path))
+            .map(|(name, path)| prepare_entry(name.clone(), path, level))
             .collect();
-
-        for ((name, _), prepared) in pending.into_iter().zip(prepared) {
-            let prepared = prepared?;
-            self.write_prepared(
-                name,
-                prepared.method,
-                prepared.crc32,
-                prepared.size,
-                &prepared.stored,
-            );
+        for entry in prepared {
+            self.add_prepared_entry(entry?)?;
         }
         Ok(self.entries.len())
     }
 
     pub fn add_file(&mut self, archive_name: impl Into<String>, content: &[u8]) -> ZipResult<()> {
+        self.add_file_at_level(archive_name, content, DEFAULT_LEVEL)
+    }
+
+    pub fn add_file_at_level(
+        &mut self,
+        archive_name: impl Into<String>,
+        content: &[u8],
+        level: u32,
+    ) -> ZipResult<()> {
+        validate_level(level)?;
         let (method, stored) = if content.is_empty() {
             (0u16, Vec::new())
         } else {
-            (8u16, zlib_deflate(content, DEFAULT_LEVEL)?)
+            (8u16, zlib_deflate(content, level)?)
         };
         self.write_prepared(
             archive_name.into(),
             method,
             zip_crc32(content),
             content.len(),
-            &stored,
-        );
+            stored,
+        )?;
         Ok(())
     }
 
-    /// Append members that were prepared elsewhere (possibly on other threads).
-    pub fn add_prepared(&mut self, entries: &[PreparedEntry]) {
-        for entry in entries {
-            self.write_prepared(
-                entry.name.clone(),
-                entry.method,
-                entry.crc32,
-                entry.size,
-                &entry.stored,
-            );
-        }
+    /// Append one finished member, moving its bytes into the output stream.
+    pub fn add_prepared_entry(&mut self, entry: PreparedEntry) -> ZipResult<()> {
+        self.write_prepared(
+            entry.name,
+            entry.method,
+            entry.crc32,
+            entry.size,
+            entry.stored,
+        )
     }
 
+    /// Append a prepared member by moving its compressed bytes into the file.
     fn write_prepared(
         &mut self,
         archive_name: String,
         method: u16,
         crc32: u32,
         size: usize,
-        stored: &[u8],
-    ) {
+        stored: Vec<u8>,
+    ) -> ZipResult<()> {
+        if self.closed {
+            return Err(ZipError::new("archive is already closed"));
+        }
         let name = archive_name.replace('\\', "/");
         let entry = ZipEntry {
             name,
@@ -532,36 +641,51 @@ impl ZipWriter {
             compressed_size: stored.len() as u32,
             uncompressed_size: size as u32,
             external_attr: 0,
-            local_header_offset: self.body.len() as u32,
+            local_header_offset: self.bytes_written as u32,
         };
 
-        append_u32(&mut self.body, LOCAL_HEADER_SIG);
-        append_u16(&mut self.body, 20); // version needed to extract
-        append_u16(&mut self.body, 0x0800); // names are UTF-8
-        append_u16(&mut self.body, entry.method);
-        append_u16(&mut self.body, entry.dos_time);
-        append_u16(&mut self.body, entry.dos_date);
-        append_u32(&mut self.body, entry.crc32);
-        append_u32(&mut self.body, entry.compressed_size);
-        append_u32(&mut self.body, entry.uncompressed_size);
-        append_u16(&mut self.body, entry.name.len() as u16);
-        append_u16(&mut self.body, 0); // extra length
-        self.body.extend_from_slice(entry.name.as_bytes());
-        self.body.extend_from_slice(stored);
+        let mut header = [0u8; 30];
+        header[..4].copy_from_slice(&LOCAL_HEADER_SIG.to_le_bytes());
+        header[4..6].copy_from_slice(&20u16.to_le_bytes());
+        header[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+        header[8..10].copy_from_slice(&entry.method.to_le_bytes());
+        header[10..12].copy_from_slice(&entry.dos_time.to_le_bytes());
+        header[12..14].copy_from_slice(&entry.dos_date.to_le_bytes());
+        header[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        header[18..22].copy_from_slice(&entry.compressed_size.to_le_bytes());
+        header[22..26].copy_from_slice(&entry.uncompressed_size.to_le_bytes());
+        header[26..28].copy_from_slice(&(entry.name.len() as u16).to_le_bytes());
+
+        let output = self
+            .output
+            .as_mut()
+            .ok_or_else(|| write_error(&self.path))?;
+        output
+            .write_all(&header)
+            .and_then(|_| output.write_all(entry.name.as_bytes()))
+            .and_then(|_| output.write_all(&stored))
+            .map_err(|_| write_error(&self.path))?;
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add((30 + entry.name.len() + stored.len()) as u64);
         self.entries.push(entry);
+        Ok(())
     }
 
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Assemble the central directory and write the finished archive.
+    /// Assemble the central directory, flush the stream and finish the archive.
     pub fn close(&mut self) -> ZipResult<()> {
-        if self.closed {
+        if self.published {
             return Ok(());
         }
+        if self.closed {
+            return Err(ZipError::new("archive is already closed"));
+        }
         self.closed = true;
-        let directory_offset = self.body.len() as u32;
+        let directory_offset = self.bytes_written as u32;
         for entry in &self.entries {
             append_u32(&mut self.directory, CENTRAL_HEADER_SIG);
             append_u16(&mut self.directory, 20); // version made by
@@ -585,17 +709,58 @@ impl ZipWriter {
 
         let directory_size = self.directory.len() as u32;
         let count = self.entries.len() as u16;
-        let mut out = std::mem::take(&mut self.body);
-        out.extend_from_slice(&self.directory);
-        append_u32(&mut out, END_OF_CENTRAL_SIG);
-        append_u16(&mut out, 0); // this disk
-        append_u16(&mut out, 0); // disk with the central directory
-        append_u16(&mut out, count);
-        append_u16(&mut out, count);
-        append_u32(&mut out, directory_size);
-        append_u32(&mut out, directory_offset);
-        append_u16(&mut out, 0); // comment length
-        write_file(&self.path, &out)
+        let mut end = Vec::with_capacity(22);
+        append_u32(&mut end, END_OF_CENTRAL_SIG);
+        append_u16(&mut end, 0); // this disk
+        append_u16(&mut end, 0); // disk with the central directory
+        append_u16(&mut end, count);
+        append_u16(&mut end, count);
+        append_u32(&mut end, directory_size);
+        append_u32(&mut end, directory_offset);
+        append_u16(&mut end, 0); // comment length
+
+        let output = self
+            .output
+            .as_mut()
+            .ok_or_else(|| write_error(&self.path))?;
+        output
+            .write_all(&self.directory)
+            .and_then(|_| output.write_all(&end))
+            .and_then(|_| output.flush())
+            .map_err(|_| write_error(&self.path))?;
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(self.directory.len() as u64 + end.len() as u64);
+        // On Windows, renaming over an open or existing target is not reliable.
+        // Finish and close the partial file first, then publish the complete ZIP.
+        let output = self.output.take().ok_or_else(|| write_error(&self.path))?;
+        output.into_inner().map_err(|_| write_error(&self.path))?;
+        // On Windows, --force must remove a complete old target before rename.
+        // This happens after the new archive is fully written and flushed.
+        if self.path.exists() {
+            #[cfg(windows)]
+            std::fs::remove_file(&self.path).map_err(|_| write_error(&self.path))?;
+        }
+        match std::fs::rename(&self.partial, &self.path) {
+            Ok(()) => {}
+            Err(_error) if self.path.exists() => {
+                return Err(write_error(&self.path));
+            }
+            Err(_) => {
+                std::fs::copy(&self.partial, &self.path).map_err(|_| write_error(&self.path))?;
+                std::fs::remove_file(&self.partial).map_err(|_| write_error(&self.path))?;
+            }
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for ZipWriter {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.partial);
+        }
     }
 }
 
@@ -639,15 +804,21 @@ pub fn list_tree_files(source_root: &Path, prefix: &str) -> Vec<(String, PathBuf
 }
 
 /// Read, checksum and compress one file into an archive member.
-pub fn prepare_entry(name: String, path: &Path) -> ZipResult<PreparedEntry> {
-    let prepared = prepare_file(path)?;
-    Ok(PreparedEntry {
+pub fn prepare_entry(name: String, path: &Path, level: u32) -> ZipResult<PreparedEntry> {
+    let content = read_whole_file(path)?;
+    Ok(PreparedEntry::from_prepared(
         name,
-        method: prepared.method,
-        crc32: prepared.crc32,
-        size: prepared.size,
-        stored: prepared.stored,
-    })
+        prepared_file(content, level)?,
+    ))
+}
+
+/// Compress one prepared byte buffer. Used by tests and by callers that
+/// already own the file contents.
+pub fn prepare_bytes(name: String, content: Vec<u8>, level: u32) -> ZipResult<PreparedEntry> {
+    Ok(PreparedEntry::from_prepared(
+        name,
+        prepared_file(content, level)?,
+    ))
 }
 
 #[cfg(test)]
@@ -662,14 +833,15 @@ mod tests {
 
     #[test]
     fn round_trip_a_stored_and_a_deflated_entry() {
-        let mut writer = ZipWriter::create(std::env::temp_dir().join("idv_zip_test.zip"));
+        let path = std::env::temp_dir().join("idv_zip_test.zip");
+        let mut writer = ZipWriter::create(&path).unwrap();
         writer.add_file("empty.txt", b"").unwrap();
         writer
             .add_file("text.txt", b"hello hello hello hello")
             .unwrap();
         writer.close().unwrap();
 
-        let reader = ZipReader::open(&std::env::temp_dir().join("idv_zip_test.zip")).unwrap();
+        let reader = ZipReader::open(&path).unwrap();
         assert_eq!(reader.entries().len(), 2);
         assert_eq!(reader.read(reader.find("empty.txt").unwrap()).unwrap(), b"");
         assert_eq!(
@@ -678,16 +850,115 @@ mod tests {
         );
         assert_eq!(reader.find("text.txt").unwrap().method, 8);
         assert_eq!(reader.find("empty.txt").unwrap().method, 0);
-        let _ = std::fs::remove_file(std::env::temp_dir().join("idv_zip_test.zip"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn archive_names_use_forward_slashes() {
-        let mut writer = ZipWriter::create(std::env::temp_dir().join("idv_zip_slash.zip"));
+        let path = std::env::temp_dir().join("idv_zip_slash.zip");
+        let mut writer = ZipWriter::create(&path).unwrap();
         writer.add_file("a\\b.txt", b"x").unwrap();
         writer.close().unwrap();
-        let reader = ZipReader::open(&std::env::temp_dir().join("idv_zip_slash.zip")).unwrap();
+        let reader = ZipReader::open(&path).unwrap();
         assert!(reader.find("a/b.txt").is_some());
-        let _ = std::fs::remove_file(std::env::temp_dir().join("idv_zip_slash.zip"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn members_stream_to_disk_before_close() {
+        let path = std::env::temp_dir().join("idv_zip_stream_test.zip");
+        let _ = std::fs::remove_file(&path);
+
+        // Incompressible data makes the compressed member exceed the writer's
+        // buffer, proving that appending a member performs real file I/O.
+        let mut state = 0x1234_5678u32;
+        let content: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut writer = ZipWriter::create(&path).unwrap();
+        writer.add_file("large.txt", &content).unwrap();
+        let partial = writer.partial.clone();
+
+        assert!(!path.exists(), "target is not published before close");
+        assert!(std::fs::metadata(&partial).unwrap().len() > 256 * 1024);
+
+        writer.close().unwrap();
+        assert!(path.exists());
+        assert!(!partial.exists());
+        let reader = ZipReader::open(&path).unwrap();
+        assert_eq!(
+            reader.read(reader.find("large.txt").unwrap()).unwrap(),
+            content
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn dropping_an_unclosed_writer_leaves_no_archive() {
+        let path = std::env::temp_dir().join("idv_zip_incomplete_test.zip");
+        let _ = std::fs::remove_file(&path);
+
+        let partial;
+        {
+            let mut writer = ZipWriter::create(&path).unwrap();
+            partial = writer.partial.clone();
+            writer.add_file("partial.txt", b"incomplete").unwrap();
+        }
+
+        assert!(!path.exists());
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn compression_levels_change_the_stored_payload() {
+        let data = b"identity v replay data ".repeat(512);
+        let fast = prepare_bytes("data.bin".to_string(), data.clone(), 0).unwrap();
+        let default = prepare_bytes("data.bin".to_string(), data.clone(), DEFAULT_LEVEL).unwrap();
+        let best = prepare_bytes("data.bin".to_string(), data, MAX_LEVEL).unwrap();
+
+        assert_eq!(fast.crc32, default.crc32);
+        assert_eq!(default.crc32, best.crc32);
+        assert!(fast.stored.len() >= default.stored.len());
+        assert!(default.stored.len() >= best.stored.len());
+    }
+
+    #[test]
+    fn invalid_compression_level_is_rejected() {
+        let error =
+            prepare_bytes("data.bin".to_string(), b"x".to_vec(), MAX_LEVEL + 1).unwrap_err();
+        assert!(error.message.contains("compression level"));
+    }
+
+    #[test]
+    fn replaces_an_existing_archive_on_close_without_leaving_partial() {
+        let path = std::env::temp_dir().join(format!("idv_zip_replace_{}.zip", std::process::id()));
+        std::fs::write(&path, b"old archive").unwrap();
+
+        let mut writer = ZipWriter::create(&path).unwrap();
+        writer.add_file("new.txt", b"new archive").unwrap();
+        writer.close().unwrap();
+
+        let reader = ZipReader::open(&path).unwrap();
+        assert_eq!(
+            reader.read(reader.find("new.txt").unwrap()).unwrap(),
+            b"new archive"
+        );
+        let partial_prefix = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .all(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    !(name.starts_with(&partial_prefix) && name.ends_with(".partial"))
+                })
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
