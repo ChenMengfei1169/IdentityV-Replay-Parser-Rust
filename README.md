@@ -109,12 +109,12 @@ assets/maps/     内置地图平面图与雷达图
 
 使用 Python 原项目 `.venv`（Python 3.14.6）直接运行 `IdentityV_Replay_Parser_CLI.py`，与 Rust 版在同一机器实测。Python CLI 不经过 PyInstaller 打包；数据已通过预热读入磁盘缓存后交替计时。每用例预热 1 次，再测 10 次（`export` 测 5 次）：
 
-| 用例 | Python 中位 | Rust 中位 | 速度比 |
-| --- | ---: | ---: | ---: |
-| `parse` | 0.276 s | **0.069 s** | **4.0×** |
-| `parse --export-csv` | 0.273 s | **0.071 s** | **3.8×** |
-| `parse --export-json` | 0.275 s | **0.072 s** | **3.9×** |
-| `export`（全部 ZIP） | 14.290 s | **9.758 s** | **1.46×** |
+| Case                  | Python median | Rust median |   Speedup |
+|-----------------------|--------------:|------------:|----------:|
+| `parse`               |       0.276 s | **0.069 s** |  **4.0×** |
+| `parse --export-csv`  |       0.273 s | **0.071 s** |  **3.8×** |
+| `parse --export-json` |       0.275 s | **0.072 s** |  **3.9×** |
+| `export` (all ZIPs)   |      14.290 s | **9.758 s** | **1.46×** |
 
 完整范围：Python/Rust 的 `parse` 为 0.263–0.293 s / 0.066–0.072 s；`parse --export-csv` 为 0.264–0.303 s / 0.068–0.078 s；`parse --export-json` 为 0.265–0.289 s / 0.070–0.077 s；`export` 为 14.055–16.049 s / 9.475–10.913 s。批量导出每次使用新的空输出目录，避免已有文件干扰计时。
 
